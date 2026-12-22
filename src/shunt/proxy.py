@@ -71,7 +71,7 @@ def select_backend(config: ShuntConfig, payload: dict[str, Any]) -> BackendConfi
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, len(text) // 4) if text else 0 #bout 4 chars per token
+    return max(1, len(text) // 4) if text else 0  # bout 4 chars per token
 
 
 def _prompt_text(payload: dict[str, Any]) -> str:
@@ -80,23 +80,26 @@ def _prompt_text(payload: dict[str, Any]) -> str:
     )
 
 
-def _extract_usage(payload: dict[str, Any], data: dict[str, Any]) -> TokenUsage:
-    usage = data.get("usage")
-    if isinstance(usage, dict):
-        prompt = usage.get("prompt_tokens")
-        completion = usage.get("completion_tokens")
-        if isinstance(prompt, int) and isinstance(completion, int):
-            return TokenUsage(
-                prompt_tokens=prompt, completion_tokens=completion, accounting="confirmed"
-            )
-
-    completion_text = ""
+def _choice_content(data: dict[str, Any], field: str) -> str:
     choices = data.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        msg = choices[0].get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            completion_text = msg["content"]
+        obj = choices[0].get(field)
+        if isinstance(obj, dict) and isinstance(obj.get("content"), str):
+            return obj["content"]
+    return ""
 
+
+def _confirmed_usage(data: dict[str, Any]) -> TokenUsage | None:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if isinstance(prompt, int) and isinstance(completion, int):
+        return TokenUsage(prompt, completion, "confirmed")
+    return None
+
+
+def _estimated_usage(payload: dict[str, Any], completion_text: str) -> TokenUsage:
     return TokenUsage(
         prompt_tokens=_estimate_tokens(_prompt_text(payload)),
         completion_tokens=_estimate_tokens(completion_text),
@@ -118,29 +121,31 @@ def _parse_sse_line(line: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _extract_delta_content(event: dict[str, Any]) -> str:
-    choices = event.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return ""
-    delta = choices[0].get("delta")
-    if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-        return delta["content"]
-    return ""
+def _record_request(backend: BackendConfig, stream: str, status: str, start: float) -> float:
+    elapsed = time.perf_counter() - start
+    REQUESTS_TOTAL.labels(
+        backend=backend.name, model=backend.model, stream=stream, status=status
+    ).inc()
+    REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream=stream).observe(elapsed)
+    return elapsed
 
 
 def _record_usage(backend: BackendConfig, usage: TokenUsage) -> None:
-    TOKENS_TOTAL.labels(
-        backend=backend.name,
-        model=backend.model,
-        direction="prompt",
-        accounting=usage.accounting,
-    ).inc(usage.prompt_tokens)
-    TOKENS_TOTAL.labels(
-        backend=backend.name,
-        model=backend.model,
-        direction="completion",
-        accounting=usage.accounting,
-    ).inc(usage.completion_tokens)
+    for direction, count in (
+        ("prompt", usage.prompt_tokens),
+        ("completion", usage.completion_tokens),
+    ):
+        TOKENS_TOTAL.labels(
+            backend=backend.name,
+            model=backend.model,
+            direction=direction,
+            accounting=usage.accounting,
+        ).inc(count)
+
+
+def _prepare_request(backend: BackendConfig, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    url = f"{backend.base_url.rstrip('/')}/chat/completions"
+    return url, {**payload, "model": backend.model}
 
 
 async def forward_non_streaming(
@@ -148,33 +153,18 @@ async def forward_non_streaming(
     backend: BackendConfig,
     payload: dict[str, Any],
 ) -> Response:
-    upstream_payload = {**payload, "model": backend.model}
-    url = f"{backend.base_url.rstrip('/')}/chat/completions"
+    url, upstream_payload = _prepare_request(backend, payload)
     start = time.perf_counter()
 
     try:
         resp = await client.post(
-            url,
-            json=upstream_payload,
-            headers=build_upstream_headers(backend),
+            url, json=upstream_payload, headers=build_upstream_headers(backend)
         )
     except httpx.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        REQUESTS_TOTAL.labels(
-            backend=backend.name, model=backend.model, stream="false", status="502"
-        ).inc()
-        REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream="false").observe(elapsed)
+        _record_request(backend, "false", "502", start)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    elapsed = time.perf_counter() - start
-    REQUESTS_TOTAL.labels(
-        backend=backend.name,
-        model=backend.model,
-        stream="false",
-        status=str(resp.status_code),
-    ).inc()
-    REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream="false").observe(elapsed)
-
+    elapsed = _record_request(backend, "false", str(resp.status_code), start)
     if resp.status_code >= 400:
         return Response(
             content=resp.content,
@@ -188,7 +178,8 @@ async def forward_non_streaming(
         raise HTTPException(status_code=502, detail="Upstream returned invalid JSON.") from exc
 
     TTFT_SECONDS.labels(backend=backend.name, stream="false").observe(elapsed)
-    _record_usage(backend, _extract_usage(payload, data))
+    usage = _confirmed_usage(data) or _estimated_usage(payload, _choice_content(data, "message"))
+    _record_usage(backend, usage)
     return JSONResponse(content=data, status_code=resp.status_code)
 
 
@@ -197,25 +188,17 @@ async def forward_streaming(
     backend: BackendConfig,
     payload: dict[str, Any],
 ) -> Response:
-    upstream_payload = {**payload, "model": backend.model}
+    url, upstream_payload = _prepare_request(backend, payload)
     upstream_payload.setdefault("stream_options", {"include_usage": True})
-    url = f"{backend.base_url.rstrip('/')}/chat/completions"
     start = time.perf_counter()
 
     req = client.build_request(
-        "POST",
-        url,
-        json=upstream_payload,
-        headers=build_upstream_headers(backend),
+        "POST", url, json=upstream_payload, headers=build_upstream_headers(backend)
     )
     try:
         resp = await client.send(req, stream=True)
     except httpx.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        REQUESTS_TOTAL.labels(
-            backend=backend.name, model=backend.model, stream="true", status="502"
-        ).inc()
-        REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream="true").observe(elapsed)
+        _record_request(backend, "true", "502", start)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     if resp.status_code >= 400:
@@ -224,33 +207,8 @@ async def forward_streaming(
             content_type = resp.headers.get("content-type", "application/json")
         finally:
             await resp.aclose()
-        elapsed = time.perf_counter() - start
-        REQUESTS_TOTAL.labels(
-            backend=backend.name,
-            model=backend.model,
-            stream="true",
-            status=str(resp.status_code),
-        ).inc()
-        REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream="true").observe(elapsed)
-        return Response(
-            content=error_body, status_code=resp.status_code, media_type=content_type
-        )
-
-    def _consume_line(line: str, completion_parts: list[str]) -> TokenUsage | None:
-        event = _parse_sse_line(line)
-        if not event:
-            return None
-        usage = event.get("usage")
-        if isinstance(usage, dict):
-            prompt = usage.get("prompt_tokens")
-            completion = usage.get("completion_tokens")
-            if isinstance(prompt, int) and isinstance(completion, int):
-                return TokenUsage(
-                    prompt_tokens=prompt, completion_tokens=completion, accounting="confirmed"
-                )
-        if delta_text := _extract_delta_content(event):
-            completion_parts.append(delta_text)
-        return None
+        _record_request(backend, "true", str(resp.status_code), start)
+        return Response(content=error_body, status_code=resp.status_code, media_type=content_type)
 
     async def _event_stream() -> AsyncIterator[bytes]:
         ACTIVE_STREAMS.labels(backend=backend.name).inc()
@@ -259,6 +217,16 @@ async def forward_streaming(
         completion_parts: list[str] = []
         confirmed_usage: TokenUsage | None = None
         status = str(resp.status_code)
+
+        def _consume(line: str) -> None:
+            nonlocal confirmed_usage
+            event = _parse_sse_line(line)
+            if not event:
+                return
+            if usage := _confirmed_usage(event):
+                confirmed_usage = usage
+            elif delta := _choice_content(event, "delta"):
+                completion_parts.append(delta)
 
         try:
             async for chunk in resp.aiter_bytes():
@@ -272,11 +240,10 @@ async def forward_streaming(
                 buffer += chunk.decode("utf-8", errors="replace")
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
-                    if parsed_usage := _consume_line(line, completion_parts):
-                        confirmed_usage = parsed_usage
+                    _consume(line)
                 yield chunk
-            if buffer and (parsed_usage := _consume_line(buffer, completion_parts)):
-                confirmed_usage = parsed_usage
+            if buffer:
+                _consume(buffer)
         except asyncio.CancelledError:
             status = "cancelled"
             CLIENT_DISCONNECTS_TOTAL.labels(backend=backend.name).inc()
@@ -287,20 +254,9 @@ async def forward_streaming(
         finally:
             ACTIVE_STREAMS.labels(backend=backend.name).dec()
             await resp.aclose()
-            elapsed = time.perf_counter() - start
-            REQUESTS_TOTAL.labels(
-                backend=backend.name,
-                model=backend.model,
-                stream="true",
-                status=status,
-            ).inc()
-            REQUEST_LATENCY_SECONDS.labels(backend=backend.name, stream="true").observe(elapsed)
-            final_usage = confirmed_usage or TokenUsage(
-                prompt_tokens=_estimate_tokens(_prompt_text(payload)),
-                completion_tokens=_estimate_tokens("".join(completion_parts)),
-                accounting="estimated",
-            )
-            _record_usage(backend, final_usage)
+            _record_request(backend, "true", status, start)
+            usage = confirmed_usage or _estimated_usage(payload, "".join(completion_parts))
+            _record_usage(backend, usage)
 
     return StreamingResponse(_event_stream(), headers=SSE_HEADERS)
 
@@ -332,11 +288,8 @@ def create_app(config: ShuntConfig | None = None) -> FastAPI:
         payload = await request.json()
         if not isinstance(payload, dict) or "messages" not in payload:
             raise HTTPException(status_code=400, detail="Request must include 'messages'.")
-
-        cfg: ShuntConfig = request.app.state.config
+        backend = select_backend(request.app.state.config, payload)
         client: httpx.AsyncClient = request.app.state.http_client
-        backend = select_backend(cfg, payload)
-
         if payload.get("stream", False):
             return await forward_streaming(client, backend, payload)
         return await forward_non_streaming(client, backend, payload)
