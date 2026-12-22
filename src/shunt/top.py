@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import httpx
 from prometheus_client.parser import text_string_to_metric_families
 from rich.console import Console
 from rich.live import Live
 from rich.table import Table
+
+COLUMNS = (
+    "Backend",
+    "Requests",
+    "Errors",
+    "Active Streams",
+    "Disconnects",
+    "Confirmed Tokens",
+    "Estimated Tokens",
+)
 
 
 @dataclass
@@ -22,87 +32,68 @@ class BackendStats:
 
 def parse_metrics(raw: str) -> dict[str, BackendStats]:
     stats: dict[str, BackendStats] = {}
-
-    def _get(backend: str) -> BackendStats:
-        return stats.setdefault(backend, BackendStats())
-
     for family in text_string_to_metric_families(raw):
         for sample in family.samples:
             backend = sample.labels.get("backend")
             if not backend:
                 continue
-            row = _get(backend)
+            row = stats.setdefault(backend, BackendStats())
+            value = int(sample.value)
             if sample.name == "shunt_requests_total":
-                count = int(sample.value)
-                row.requests += count
+                row.requests += value
                 if sample.labels.get("status", "200") != "200":
-                    row.errors += count
+                    row.errors += value
             elif sample.name == "shunt_active_streams":
-                row.active_streams = int(sample.value)
+                row.active_streams = value
             elif sample.name == "shunt_client_disconnects_total":
-                row.disconnects += int(sample.value)
+                row.disconnects += value
             elif sample.name == "shunt_tokens_total":
                 if sample.labels.get("accounting") == "confirmed":
-                    row.confirmed_tokens += int(sample.value)
+                    row.confirmed_tokens += value
                 else:
-                    row.estimated_tokens += int(sample.value)
-
+                    row.estimated_tokens += value
     return stats
 
 
 def build_table(url: str, stats: dict[str, BackendStats], error: str | None = None) -> Table:
-    title = f"shunt top  ({url})"
-    if error:
-        title = f"{title}  [red]error: {error}[/red]"
+    title = f"shunt top  ({url})" + (f"  [red]error: {error}[/red]" if error else "")
     table = Table(title=title)
-    table.add_column("Backend")
-    table.add_column("Requests", justify="right")
-    table.add_column("Errors", justify="right")
-    table.add_column("Active Streams", justify="right")
-    table.add_column("Disconnects", justify="right")
-    table.add_column("Confirmed Tokens", justify="right")
-    table.add_column("Estimated Tokens", justify="right")
+    for col in COLUMNS:
+        table.add_column(col, justify="left" if col == "Backend" else "right")
 
     if not stats:
         table.add_row("-", "0", "0", "0", "0", "0", "0")
         return table
 
     for name in sorted(stats):
-        row = stats[name]
+        r = stats[name]
         table.add_row(
             name,
-            str(row.requests),
-            str(row.errors),
-            str(row.active_streams),
-            str(row.disconnects),
-            str(row.confirmed_tokens),
-            str(row.estimated_tokens),
+            str(r.requests),
+            str(r.errors),
+            str(r.active_streams),
+            str(r.disconnects),
+            str(r.confirmed_tokens),
+            str(r.estimated_tokens),
         )
     return table
 
 
-@dataclass
-class _TopState:
-    stats: dict[str, BackendStats] = field(default_factory=dict)
-    error: str | None = None
-
-
 def run_top(url: str = "http://127.0.0.1:8000", interval: float = 1.0) -> None:
     metrics_url = f"{url.rstrip('/')}/metrics"
-    console = Console()
-    state = _TopState()
+    stats: dict[str, BackendStats] = {}
+    error: str | None = None
 
     with (
         httpx.Client(timeout=2.0) as client,
-        Live(build_table(url, state.stats), console=console, refresh_per_second=4) as live,
+        Live(build_table(url, stats), console=Console(), refresh_per_second=4) as live,
     ):
         while True:
             try:
                 resp = client.get(metrics_url)
                 resp.raise_for_status()
-                state.stats = parse_metrics(resp.text)
-                state.error = None
+                stats, error = parse_metrics(resp.text), None
             except httpx.HTTPError as exc:
-                state.error = str(exc)
-            live.update(build_table(url, state.stats, state.error))
+                error = str(exc)
+            live.update(build_table(url, stats, error))
             time.sleep(interval)
