@@ -1,0 +1,30 @@
+# Example shunt configuration (copy to shunt.yaml and customize)
+server:
+  host: 127.0.0.1
+  port: 8000
+
+default_target: weak
+
+weak_backend:
+  name: ollama-local
+  base_url: http://localhost:11434/v1
+  model: qwen2.5:1.5b
+  api_key_env: null
+  timeout_connect: 5.0
+  timeout_read: 60.0
+  timeout_write: 10.0
+  timeout_pool: 5.0
+  max_connections: 100
+  max_keepalive_connections: 20
+
+strong_backend:
+  name: groq-free
+  base_url: https://api.groq.com/openai/v1
+  model: llama-3.3-70b-versatile
+  api_key_env: GROQ_API_KEY
+  timeout_connect: 5.0
+  timeout_read: 60.0
+  timeout_write: 10.0
+  timeout_pool: 5.0
+  max_connections: 50
+  max_keepalive_connections: 10
